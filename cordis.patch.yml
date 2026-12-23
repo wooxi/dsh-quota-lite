@@ -1,0 +1,3 @@
+- insert:
+    - id: quota-lite
+      name: dsh-quota-lite

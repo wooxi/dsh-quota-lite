@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "极简额度",
+    "description": "在左下角头像上方紧凑展示 DeepSeek、OpenCode Go 与 Antigravity（多账号）的实时余额与剩余额度，点击向上弹出进度条明细卡片。走 DSH 原生登录鉴权，零计费与价格表设置。"
+  }
+}

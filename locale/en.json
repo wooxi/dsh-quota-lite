@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Quota lite",
+    "description": "Compact quota bar above the sidebar account row showing live DeepSeek balance, OpenCode Go windows, and multi-account Antigravity (agy) quotas. Uses DSH native authentication with zero billing settings."
+  }
+}
