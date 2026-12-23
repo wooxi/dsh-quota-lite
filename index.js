@@ -12,7 +12,7 @@
  */
 import { spawn } from 'node:child_process'
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
 
 export const name = 'quota-lite'
@@ -20,7 +20,7 @@ export const inject = ['connection', 'credentials']
 
 const ROUTE = '/api/dsh/quota-lite'
 const MAX_STDOUT_BYTES = 512 * 1024
-const AGY_TIMEOUT_MS = 30_000
+const AGY_TIMEOUT_MS = 45_000
 const HTTP_TIMEOUT_MS = 10_000
 const MIN_FORCE_INTERVAL_MS = 5_000
 
@@ -38,6 +38,8 @@ const DEFAULT_SETTINGS = Object.freeze({
   showResetTime: true,
   deepseekUrl: DEFAULT_DEEPSEEK_URL,
 })
+
+const IS_WIN = process.platform === 'win32'
 
 const FORWARD_ENV_KEYS = [
   'PATH',
@@ -60,10 +62,81 @@ const FORWARD_ENV_KEYS = [
   'https_proxy',
   'all_proxy',
   'no_proxy',
+  // Windows essentials
+  'SYSTEMROOT',
+  'WINDIR',
+  'COMSPEC',
+  'PATHEXT',
+  'SYSTEMDRIVE',
+  'USERNAME',
+  'USERDOMAIN',
+  'USERPROFILE',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'PROGRAMDATA',
+  'PROGRAMFILES',
+  'PROGRAMFILES(X86)',
+  'COMMONPROGRAMFILES',
+  'COMMONPROGRAMFILES(X86)',
+  'COMMONPROGRAMW6432',
+  'PROGRAMW6432',
+  'OS',
+  'COMPUTERNAME',
+  'ALLUSERSPROFILE',
+  'PUBLIC',
+  'LOGONSERVER',
+  'SESSIONNAME',
+  'USERDOMAIN_ROAMINGPROFILE',
+  'DRIVERDATA',
+  'PROCESSOR_ARCHITECTURE',
+  'NUMBER_OF_PROCESSORS',
+  'DSH_HOME',
+  'DSH_STATE_DIR',
+  'AGY_CLI_DISABLE_AUTO_UPDATE',
+  'AGY_CLI_INTERACTIVE_HEADLESS',
+  'AGY_CLI_NONINTERACTIVE_HEADLESS',
+  'BROWSER',
+  'CI',
 ]
 
+const FORWARD_ENV_KEYS_UPPER = new Set(FORWARD_ENV_KEYS.map((k) => k.toUpperCase()))
+const ISOLATED_SKIP_ENV_UPPER = new Set([
+  'DBUS_SESSION_BUS_ADDRESS',
+  'XDG_RUNTIME_DIR',
+  'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
+])
+
+function getEnvValue(name) {
+  if (process.env[name] !== undefined) return process.env[name]
+  if (!IS_WIN) return undefined
+  const upper = name.toUpperCase()
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k.toUpperCase() === upper) return v
+  }
+  return undefined
+}
+
+function deleteEnvKey(env, name) {
+  if (!IS_WIN) {
+    delete env[name]
+    return
+  }
+  const upper = name.toUpperCase()
+  for (const k of Object.keys(env)) {
+    if (k.toUpperCase() === upper) delete env[k]
+  }
+}
+
+function stripOuterQuotes(raw) {
+  const s = String(raw || '').trim()
+  return s.length >= 2 && s.startsWith('"') && s.endsWith('"') ? s.slice(1, -1).trim() : s
+}
+
 function getDshHome() {
-  return process.env.DSH_HOME || join(homedir(), '.dsh')
+  return process.env.DSH_HOME || process.env.DSH_STATE_DIR || join(homedir(), '.dsh')
 }
 
 function getSettingsPath() {
@@ -321,7 +394,7 @@ function isExecutableFile(filePath) {
   try {
     const st = statSync(filePath)
     if (!st.isFile()) return false
-    accessSync(filePath, constants.X_OK)
+    accessSync(filePath, IS_WIN ? constants.F_OK : constants.X_OK)
     return true
   } catch {
     return false
@@ -330,20 +403,48 @@ function isExecutableFile(filePath) {
 
 function resolveAgyBinary() {
   const candidates = []
-  const override = process.env.AGY_CLI_BIN?.trim()
+  const override = stripOuterQuotes(getEnvValue('AGY_CLI_BIN'))
   if (override) candidates.push(override)
-  const pathVal = process.env.PATH || ''
+  const pathVal = getEnvValue('PATH') || ''
+  const binNames = IS_WIN ? ['agy.exe', 'agy.cmd', 'agy.bat', 'agy'] : ['agy']
   for (const dir of pathVal.split(delimiter)) {
-    const clean = dir.trim()
-    if (clean && isAbsolute(clean)) candidates.push(join(clean, 'agy'))
+    const clean = stripOuterQuotes(dir)
+    if (clean && isAbsolute(clean)) {
+      for (const name of binNames) candidates.push(join(clean, name))
+    }
   }
   const home = homedir()
-  candidates.push(
-    join(home, '.local', 'bin', 'agy'),
-    join(home, 'bin', 'agy'),
-    '/usr/local/bin/agy',
-    '/opt/homebrew/bin/agy',
-  )
+  if (IS_WIN) {
+    const localAppData = getEnvValue('LOCALAPPDATA') || ''
+    const appData = getEnvValue('APPDATA') || ''
+    if (localAppData) {
+      candidates.push(
+        join(localAppData, 'agy', 'bin', 'agy.exe'),
+        join(localAppData, 'agy', 'bin', 'agy.cmd'),
+        join(localAppData, 'agy', 'bin', 'agy.bat'),
+        join(localAppData, 'agy', 'agy.exe'),
+        join(localAppData, 'Programs', 'agy', 'agy.exe'),
+        join(localAppData, 'Programs', 'agy', 'bin', 'agy.exe'),
+        join(localAppData, 'Microsoft', 'WinGet', 'Links', 'agy.exe'),
+        join(localAppData, 'pnpm', 'agy.exe'),
+        join(localAppData, 'pnpm', 'agy.cmd'),
+      )
+    }
+    if (appData) {
+      candidates.push(join(appData, 'npm', 'agy.cmd'))
+    }
+    candidates.push(
+      join(home, '.local', 'bin', 'agy.exe'),
+      join(home, 'bin', 'agy.exe'),
+    )
+  } else {
+    candidates.push(
+      join(home, '.local', 'bin', 'agy'),
+      join(home, 'bin', 'agy'),
+      '/usr/local/bin/agy',
+      '/opt/homebrew/bin/agy',
+    )
+  }
   for (const c of [...new Set(candidates)]) {
     if (isExecutableFile(c)) return c
   }
@@ -444,20 +545,72 @@ function parseAgyUsageJson(stdout) {
 function runAgyForAccount(cliPath, account) {
   return new Promise((resolve) => {
     const env = {}
-    for (const k of FORWARD_ENV_KEYS) {
-      if (account.homeDir && (k === 'DBUS_SESSION_BUS_ADDRESS' || k === 'XDG_RUNTIME_DIR' || k === 'XDG_CONFIG_HOME' || k === 'XDG_DATA_HOME')) {
-        continue
+    if (IS_WIN) {
+      for (const [k, v] of Object.entries(process.env)) {
+        if (v === undefined) continue
+        const upper = k.toUpperCase()
+        if (!FORWARD_ENV_KEYS_UPPER.has(upper)) continue
+        if (account.homeDir && ISOLATED_SKIP_ENV_UPPER.has(upper)) continue
+        env[k] = v
       }
-      if (process.env[k] !== undefined) env[k] = process.env[k]
+      // Ensure TEMP/TMP point to an existing directory on Windows
+      const rawTemp = env.TEMP || env.TMP || getEnvValue('TEMP') || getEnvValue('TMP') || ''
+      if (!rawTemp || !existsSync(rawTemp)) {
+        const localAppData = getEnvValue('LOCALAPPDATA') || ''
+        const fallbackTemp = (localAppData && existsSync(join(localAppData, 'Temp')))
+          ? join(localAppData, 'Temp')
+          : tmpdir()
+        deleteEnvKey(env, 'TEMP')
+        deleteEnvKey(env, 'TMP')
+        env.TEMP = fallbackTemp
+        env.TMP = fallbackTemp
+      }
+    } else {
+      for (const k of FORWARD_ENV_KEYS) {
+        if (account.homeDir && ISOLATED_SKIP_ENV_UPPER.has(k.toUpperCase())) {
+          continue
+        }
+        if (process.env[k] !== undefined) env[k] = process.env[k]
+      }
     }
-    if (account.homeDir) env.HOME = account.homeDir
+    // Non-interactive headless flags (match dsh-agy-link to prevent update/browser hangs)
+    if (env.AGY_CLI_DISABLE_AUTO_UPDATE === undefined) env.AGY_CLI_DISABLE_AUTO_UPDATE = '1'
+    if (env.AGY_CLI_INTERACTIVE_HEADLESS === undefined) env.AGY_CLI_INTERACTIVE_HEADLESS = '1'
+    if (env.AGY_CLI_NONINTERACTIVE_HEADLESS === undefined) env.AGY_CLI_NONINTERACTIVE_HEADLESS = '1'
+    if (env.BROWSER === undefined) env.BROWSER = 'none'
+    if (env.CI === undefined) env.CI = '1'
+
+    if (account.homeDir) {
+      deleteEnvKey(env, 'HOME')
+      env.HOME = account.homeDir
+      if (IS_WIN) {
+        const geminiDir = join(account.homeDir, '.gemini')
+        deleteEnvKey(env, 'USERPROFILE')
+        deleteEnvKey(env, 'HOMEDRIVE')
+        deleteEnvKey(env, 'HOMEPATH')
+        env.USERPROFILE = account.homeDir
+        const driveMatch = account.homeDir.match(/^([A-Za-z]:)(.*)$/)
+        if (driveMatch) {
+          env.HOMEDRIVE = driveMatch[1]
+          env.HOMEPATH = driveMatch[2] || '\\'
+        }
+        env.GEMINI_CLI_HOME = geminiDir
+        env.ANTIGRAVITY_GEMINI_DIR = geminiDir
+        env.ANTIGRAVITY_APP_DATA_DIR = join(geminiDir, 'antigravity-cli')
+        env.DSH_STATE_DIR = getDshHome()
+        env.SSH_CONNECTION = '127.0.0.1 0 127.0.0.1 0'
+      }
+    }
     if (account.proxy) {
-      env.HTTP_PROXY = account.proxy
-      env.HTTPS_PROXY = account.proxy
-      env.ALL_PROXY = account.proxy
-      env.http_proxy = account.proxy
-      env.https_proxy = account.proxy
-      env.all_proxy = account.proxy
+      for (const pk of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']) {
+        deleteEnvKey(env, pk)
+        env[pk] = account.proxy
+      }
+      if (!IS_WIN) {
+        env.http_proxy = account.proxy
+        env.https_proxy = account.proxy
+        env.all_proxy = account.proxy
+      }
     }
 
     let stdout = ''
@@ -470,20 +623,51 @@ function runAgyForAccount(cliPath, account) {
       resolve(value)
     }
 
+    const args = ['--output-format', 'json', '--print', '/usage']
+    const isWinCmd = IS_WIN && /\.(cmd|bat)$/i.test(cliPath)
+    const cwd = (account.homeDir && existsSync(account.homeDir)) ? account.homeDir : homedir()
     let child
     try {
-      child = spawn(cliPath, ['--output-format', 'json', '--print', '/usage'], {
-        env,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      })
+      child = isWinCmd
+        ? spawn(`"${cliPath}"`, args, {
+            env,
+            cwd,
+            stdio: ['pipe', 'pipe', 'pipe'],
+            windowsHide: true,
+            shell: true,
+          })
+        : spawn(cliPath, args, {
+            env,
+            cwd,
+            stdio: ['pipe', 'pipe', 'pipe'],
+            windowsHide: true,
+          })
+      try {
+        child.stdin?.on('error', () => {})
+        child.stdin?.end()
+      } catch {}
     } catch (err) {
       finish({ status: 'error', message: String(err?.message || err), groups: [] })
       return
     }
 
     const timer = setTimeout(() => {
-      try { child.kill('SIGKILL') } catch {}
-      finish({ status: 'error', message: 'agy 查询超时', groups: [] })
+      try {
+        if (isWinCmd && child.pid) {
+          spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+            windowsHide: true,
+            stdio: 'ignore',
+          })
+        } else {
+          child.kill('SIGKILL')
+        }
+      } catch {}
+      const briefErr = stderr.trim().split(/\r?\n/)[0]?.slice(0, 80)
+      finish({
+        status: 'error',
+        message: briefErr ? `agy 查询超时 (${briefErr})` : 'agy 查询超时',
+        groups: [],
+      })
     }, AGY_TIMEOUT_MS)
 
     child.stdout.on('data', (chunk) => {
